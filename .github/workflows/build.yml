@@ -47,7 +47,7 @@ jobs:
           else
             UPSTREAM_TAG="$(
               gh api 'repos/linux-surface/linux-surface/releases?per_page=30' \
-                --jq '[.[] | select(.tag_name | startswith("arch-"))][0].tag_name'
+                --jq '[.[] | select(.tag_name | startswith("arch-"))] | sort_by(.published_at) | last | .tag_name'
             )"
           fi
 
