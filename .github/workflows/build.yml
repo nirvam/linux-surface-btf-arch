@@ -89,7 +89,7 @@ jobs:
       - name: Free disk space on runner
         uses: jlumbroso/free-disk-space@main
         with:
-          tool-cache: true
+          preinstalled-runtimes: true
           android: true
           dotnet: true
           haskell: true
@@ -130,8 +130,8 @@ jobs:
           set -euo pipefail
 
           docker run --rm \
-            -v "${PWD}/upstream/pkg/arch/kernel:/build" \
-            -w /build \
+            -v "${PWD}/upstream:/upstream" \
+            -w /upstream/pkg/arch/kernel \
             archlinux:base-devel \
             bash -euxo pipefail -c '
               pacman -Syu --noconfirm
@@ -142,10 +142,10 @@ jobs:
 
               # Build as unprivileged user
               useradd -m builder
-              chown -R builder:builder /build
+              chown -R builder:builder /upstream/pkg/arch/kernel
 
               runuser -u builder -- bash -euxo pipefail -c "
-                cd /build
+                cd /upstream/pkg/arch/kernel
                 PKGEXT=.pkg.tar.zst MAKEFLAGS=-j\$(nproc) \
                   makepkg -f --skippgpcheck --skipchecksums --noconfirm
               "
