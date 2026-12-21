@@ -1,0 +1,3 @@
+upstream/
+*.pkg.tar.zst
+SHA256SUMS

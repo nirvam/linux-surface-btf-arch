@@ -1,0 +1,205 @@
+name: Build linux-surface-btf (Arch)
+
+on:
+  schedule:
+    # Daily check for new upstream arch-* releases (03:17 UTC)
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream arch-* release tag (leave empty for latest arch-* release)'
+        required: false
+        default: ''
+      force:
+        description: 'Force rebuild even if the release already exists'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-linux-surface-btf
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    name: Check upstream Arch release
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_tag: ${{ steps.resolve.outputs.upstream_tag }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+    steps:
+      - name: Resolve target upstream tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "${INPUT_TAG}" ]; then
+            UPSTREAM_TAG="${INPUT_TAG}"
+            gh api "repos/linux-surface/linux-surface/git/ref/tags/${UPSTREAM_TAG}" > /dev/null
+          else
+            UPSTREAM_TAG="$(
+              gh api 'repos/linux-surface/linux-surface/releases?per_page=30' \
+                --jq '[.[] | select(.tag_name | startswith("arch-"))][0].tag_name'
+            )"
+          fi
+
+          if [ -z "${UPSTREAM_TAG}" ] || [ "${UPSTREAM_TAG}" = "null" ]; then
+            echo "::error::Failed to resolve upstream arch-* release tag"
+            exit 1
+          fi
+
+          RELEASE_TAG="${UPSTREAM_TAG}-btf"
+          echo "Upstream tag: ${UPSTREAM_TAG}"
+          echo "Release tag:  ${RELEASE_TAG}"
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
+            if [ "${FORCE}" = "true" ]; then
+              echo "Release ${RELEASE_TAG} exists, but force=true; proceeding with rebuild."
+              SHOULD_BUILD="true"
+            else
+              echo "Release ${RELEASE_TAG} already exists; skipping build."
+              SHOULD_BUILD="false"
+            fi
+          else
+            echo "Release ${RELEASE_TAG} does not exist; triggering build."
+            SHOULD_BUILD="true"
+          fi
+
+          {
+            echo "upstream_tag=${UPSTREAM_TAG}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "should_build=${SHOULD_BUILD}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Build ${{ needs.check.outputs.release_tag }}
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Free disk space on runner
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Show available disk space
+        run: df -h
+
+      - name: Clone upstream linux-surface at target tag
+        env:
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch "${UPSTREAM_TAG}" \
+            https://github.com/linux-surface/linux-surface.git upstream
+
+      - name: Patch PKGBUILD and arch.config for BTF
+        run: |
+          set -euo pipefail
+
+          PKGBUILD="upstream/pkg/arch/kernel/PKGBUILD"
+          ARCH_CONFIG="upstream/pkg/arch/kernel/arch.config"
+
+          # Rename pkgbase so it coexists cleanly with official [linux-surface] repo
+          sed -i 's/^pkgbase=linux-surface$/pkgbase=linux-surface-btf/' "${PKGBUILD}"
+          grep -q '^pkgbase=linux-surface-btf$' "${PKGBUILD}"
+
+          # Remove forced debug-info / BTF disabling (config.x86_64 already enables DWARF5 + BTF)
+          sed -i '/CONFIG_DEBUG_INFO/d; /CONFIG_BPF_PRELOAD/d' "${ARCH_CONFIG}"
+
+          echo "=== Upstream diff ==="
+          git -C upstream diff
+
+      - name: Build packages in Arch Linux container
+        run: |
+          set -euo pipefail
+
+          docker run --rm \
+            -v "${PWD}/upstream/pkg/arch/kernel:/build" \
+            -w /build \
+            archlinux:base-devel \
+            bash -euxo pipefail -c '
+              pacman -Syu --noconfirm
+
+              # Install all PKGBUILD makedepends
+              mapfile -t deps < <(bash -c "source PKGBUILD && printf \"%s\n\" \"\${makedepends[@]}\"")
+              pacman -S --noconfirm --needed "${deps[@]}"
+
+              # Build as unprivileged user
+              useradd -m builder
+              chown -R builder:builder /build
+
+              runuser -u builder -- bash -euxo pipefail -c "
+                cd /build
+                PKGEXT=.pkg.tar.zst MAKEFLAGS=-j\$(nproc) \
+                  makepkg -f --skippgpcheck --skipchecksums --noconfirm
+              "
+
+              # Verify BTF and eBPF options are active in the compiled kernel config
+              kconfigs=(src/linux-*/.config)
+              kconfig="${kconfigs[0]}"
+              grep -q "^CONFIG_DEBUG_INFO_DWARF5=y$" "${kconfig}"
+              grep -q "^CONFIG_DEBUG_INFO_BTF=y$" "${kconfig}"
+              grep -q "^CONFIG_DEBUG_INFO_BTF_MODULES=y$" "${kconfig}"
+              grep -q "^CONFIG_BPF_SYSCALL=y$" "${kconfig}"
+
+              # Collect artifacts and generate checksums
+              mkdir -p release
+              mv linux-surface-btf-*.pkg.tar.zst release/
+              (cd release && sha256sum *.pkg.tar.zst > SHA256SUMS)
+              ls -lh release/
+
+              # Clean up build tree to free disk space
+              rm -rf src pkg
+            '
+
+      - name: Show remaining disk space
+        run: df -h
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          if [ "${FORCE}" = "true" ]; then
+            gh release delete "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --yes --cleanup-tag || true
+          fi
+
+          gh release create "${RELEASE_TAG}" \
+            upstream/pkg/arch/kernel/release/*.pkg.tar.zst \
+            upstream/pkg/arch/kernel/release/SHA256SUMS \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "linux-surface-btf (${UPSTREAM_TAG})" \
+            --notes "$(cat <<EOF
+          Automated Arch Linux build of \`linux-surface\` from upstream tag [\`${UPSTREAM_TAG}\`](https://github.com/linux-surface/linux-surface/releases/tag/${UPSTREAM_TAG}) with BTF enabled.
+
+          ### Changes vs Upstream
+          - \`pkgbase\` renamed to \`linux-surface-btf\` (coexists with official \`[linux-surface]\` repo without conflicts).
+          - Removed \`CONFIG_DEBUG_INFO_NONE=y\` / \`# CONFIG_DEBUG_INFO_BTF is not set\` overrides in \`arch.config\`, restoring Arch defaults (\`CONFIG_DEBUG_INFO_DWARF5=y\`, \`CONFIG_DEBUG_INFO_BTF=y\`, \`CONFIG_DEBUG_INFO_BTF_MODULES=y\`).
+
+          ### Install
+          \`\`\`bash
+          gh release download ${RELEASE_TAG} --repo ${GITHUB_REPOSITORY} -p '*.pkg.tar.zst'
+          sudo pacman -U ./linux-surface-btf-*.pkg.tar.zst
+          \`\`\`
+          EOF
+          )"
